@@ -13,10 +13,17 @@
 //     the ~30 bps round-trip cost (10 bps fee + 5 bps slippage each way):
 //     TSLAX +133.1 bps (B&H max DD 1.89%), QQQX +51.1 bps (DD 1.00%).
 //     SPYX +22.4 bps and NVDAX +14.6 bps do not, so they are not bought.
-//   - $50 legs, ten per asset, bought in the first 10 bars and sold in the
-//     last 10 bars (seq 1429-1438), one leg per asset per bar. Small legs
-//     keep price impact under 1 bp (pools are ~$0.8-1.1M deep); the total
-//     round-trip cost is ~30 bps of the $1,000 turned over.
+//   - $50 legs, ten per asset, entered on a 6-bar cadence spread across
+//     the first 60 bars (seq 0, 6, ..., 54) and unwound on the same
+//     cadence across the final stretch (seq 1384, 1390, ..., 1438), one
+//     leg per asset per scheduled bar. Spreading the entry over the first
+//     hour instead of concentrating it in the first 10 minutes averages
+//     the fill price across more of the window's path; on the dev window
+//     the approximate simulator measured the spread schedule ahead of the
+//     concentrated one (+$5.57 vs +$5.29 net, max DD 1.41% vs 1.43%,
+//     +$3.57 vs +$3.28 at double fees). Small legs keep price impact
+//     under 1 bp (pools are ~$0.8-1.1M deep); the total round-trip cost
+//     is ~30 bps of the $1,000 turned over.
 //   - No pacing cycle: the race guardrail is 20 trades and this bot makes
 //     40 (20 buys + 20 sells), so every trade is a real leg.
 //   - Circuit breaker: if equity falls 20% from its peak, sell everything
@@ -34,9 +41,11 @@ const ASSETS = ['TSLAX', 'QQQX'] as const;
 const LEG_NOTIONAL = 50_000_000n; // $50 in micro-USDC (quote units)
 const LEGS_PER_ASSET = 10;
 const BUY_FIRST_SEQ = 0;
-const BUY_LAST_SEQ = 9;
-const SELL_FIRST_SEQ = 1429;
+const BUY_LAST_SEQ = 54;
+const BUY_STRIDE = 6; // one leg per asset every 6 bars -> 10 legs over 60 bars
+const SELL_FIRST_SEQ = 1384;
 const SELL_LAST_SEQ = 1438;
+const SELL_STRIDE = 6; // unwind on the same 6-bar cadence, last sell at 1438
 const MAX_SLIPPAGE_BPS = 200;
 const MIN_NOTIONAL = 1_000_000n; // $1
 const BREAKER_NUM = 4n; // halt when equity <= 4/5 of peak (a 20% fall)
@@ -80,9 +89,10 @@ await runBars({
 
     const seq = state.seq;
 
-    // Build phase: one $50 leg per asset per bar, trimmed to the 50%
-    // per-position weight cap and to the cash actually available.
-    if (seq >= BUY_FIRST_SEQ && seq <= BUY_LAST_SEQ) {
+    // Build phase: one $50 leg per asset on each scheduled bar (every 6th
+    // bar across the first 60), trimmed to the 50% per-position weight cap
+    // and to the cash actually available.
+    if (seq >= BUY_FIRST_SEQ && seq <= BUY_LAST_SEQ && (seq - BUY_FIRST_SEQ) % BUY_STRIDE === 0) {
       for (const s of ASSETS) {
         if ((legsBought.get(s) ?? 0) >= LEGS_PER_ASSET) continue;
         const room = state.weightRoom(s);
@@ -96,9 +106,11 @@ await runBars({
       return orders;
     }
 
-    // Wind-down phase: sell 1 / (legs still held) of each position per bar,
-    // so the last sell bar empties the position exactly.
-    if (seq >= SELL_FIRST_SEQ && seq <= SELL_LAST_SEQ) {
+    // Wind-down phase: on each scheduled bar (every 6th bar from seq 1384
+    // to 1438) sell 1 / (legs still held) of each position, so the last
+    // scheduled sell bar empties the position exactly. The final bar
+    // (1439) rejects orders as after_end, so the cadence ends at 1438.
+    if (seq >= SELL_FIRST_SEQ && seq <= SELL_LAST_SEQ && (seq - SELL_FIRST_SEQ) % SELL_STRIDE === 0) {
       for (const s of ASSETS) {
         const held = state.positions.get(s);
         const bought = legsBought.get(s) ?? 0;
